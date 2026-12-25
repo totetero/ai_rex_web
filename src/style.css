@@ -3,9 +3,48 @@ body {
   margin: 0;
   height: 100%;
   background: #000;
+  color: #ddd;
+  font-family: system-ui, sans-serif;
+  font-size: 14px;
+}
+
+body {
+  display: flex;
+  flex-direction: column;
+}
+
+#toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding: 6px;
+  background: #1b1b1b;
+  border-bottom: 1px solid #333;
+}
+
+#connect-form {
+  display: flex;
+  gap: 6px;
+}
+
+#server-url {
+  width: 16em;
+}
+
+#toolbar input,
+#toolbar select,
+#toolbar button {
+  font: inherit;
+  max-width: 14em;
+}
+
+#status {
+  color: #e8b45a;
 }
 
 #terminal {
-  position: fixed;
-  inset: 0;
+  flex: 1;
+  min-height: 0;
+  padding: 2px;
 }

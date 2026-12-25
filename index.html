@@ -6,6 +6,18 @@
     <title>ai_rex_web</title>
   </head>
   <body>
+    <header id="toolbar">
+      <form id="connect-form">
+        <input id="server-url" type="url" placeholder="http://127.0.0.1:7297" required />
+        <button type="submit" id="connect">接続</button>
+      </form>
+      <select id="session" aria-label="セッション" disabled></select>
+      <select id="block" aria-label="ペイン" disabled></select>
+      <button type="button" id="fit" disabled title="この画面の大きさに合わせる（他の端末の表示も変わります）">
+        画面に合わせる
+      </button>
+      <span id="status" role="status"></span>
+    </header>
     <div id="terminal"></div>
     <script type="module" src="/src/main.ts"></script>
   </body>
