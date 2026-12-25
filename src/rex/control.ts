@@ -194,6 +194,16 @@ export class RexControlConnection {
     this.ws.close(1000);
   }
 
+  /**
+   * 応答のない接続を見捨てる。クローズフレームを送らないので、サーバーはこのクライアントを
+   * しばらく保持し、reconnect_token で再開できる。待っている呼び出しは失敗させ、onClose も呼ぶ。
+   */
+  abandon(): void {
+    this.ws.onmessage = null;
+    this.ws.onclose = null;
+    this.handleClose(1006, 'abandoned');
+  }
+
   private handleMessage(data: unknown): void {
     let msg: Record<string, unknown>;
     try {
