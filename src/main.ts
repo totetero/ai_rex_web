@@ -2,7 +2,8 @@ import { Terminal } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
 import '@xterm/xterm/css/xterm.css';
 import './style.css';
-import { RexControlConnection, controlUrl } from './rex/control';
+import { controlUrl } from './rex/control';
+import { ReconnectingControl } from './rex/reconnecting-control';
 import { listTerminalBlocks, pickDefaultBlock, type SessionView, type TerminalBlock } from './rex/view';
 import { TerminalSession } from './terminal-session';
 
@@ -22,10 +23,25 @@ const fit = new FitAddon();
 term.loadAddon(fit);
 term.open($('terminal'));
 
-let control: RexControlConnection | null = null;
+let control: ReconnectingControl | null = null;
 let session: TerminalSession | null = null;
 let serverUrl = '';
 let sessionId = '';
+/** 表示しているペイン。出力接続が切れたときに開き直すために覚えておく。 */
+let blockId = '';
+let reopenTimer: ReturnType<typeof setTimeout> | undefined;
+/** openBlock を呼ぶたびに増やす。待っている間に次の openBlock が始まったら、古い方の結果は捨てる。 */
+let openSeq = 0;
+
+/**
+ * ペインを開き直している間に打たれたキー。開けたら送る。
+ * 長く開けないときに古い入力が溜まり続けないよう、上限を超えた分は捨てる。
+ */
+let pendingInput = '';
+const MAX_PENDING_INPUT = 4096;
+
+/** 出力接続が切れたとき、開き直すまでに待つ時間。最後の値を繰り返す。 */
+const REOPEN_DELAYS_MS = [500, 1_000, 2_000, 5_000];
 
 const setStatus = (text: string) => (statusText.textContent = text);
 
@@ -40,11 +56,22 @@ sessionSelect.addEventListener('change', () => void openSession(sessionSelect.va
 blockSelect.addEventListener('change', () => void openBlock(blockSelect.value));
 fitButton.addEventListener('click', () => void fitToScreen());
 
+term.onData((data) => {
+  if (session) session.sendInput(data);
+  else if (blockId) pendingInput = (pendingInput + data).slice(-MAX_PENDING_INPUT);
+});
+
+// スリープから戻ったときやネットワークが戻ったときは、接続が生きているかすぐに確かめる
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'visible') void control?.checkNow();
+});
+window.addEventListener('online', () => void control?.checkNow());
+
 async function connect(url: string): Promise<void> {
   closeAll();
   setStatus('サーバーに接続しています…');
   try {
-    control = await RexControlConnection.open({
+    control = await ReconnectingControl.connect({
       url: controlUrl(url),
       client: { kind: 'app', platform: 'web', name: 'ai_rex_web', version: '0.1.0' },
     });
@@ -55,11 +82,15 @@ async function connect(url: string): Promise<void> {
   serverUrl = url;
   localStorage.setItem(SERVER_KEY, url);
   const conn = control;
-  control.onClose((e) => {
-    // 接続し直したときは、古い接続が閉じた知らせを無視する
+  control.onStateChange((state) => {
+    // 接続し直したときは、古い接続の知らせを無視する
     if (control !== conn) return;
-    setStatus(e.message);
-    disableSelectors();
+    if (state === 'reconnecting') setStatus('再接続しています…');
+    else if (state === 'connected') setStatus('');
+  });
+  control.onReconnected((resumed) => {
+    if (control !== conn) return;
+    void afterReconnect(resumed);
   });
 
   const { sessions } = await control.call<{ sessions: { session_id: string; label: string }[] | null }>(
@@ -96,26 +127,78 @@ async function openSession(id: string): Promise<void> {
   await openBlock(first.blockId);
 }
 
-async function openBlock(blockId: string): Promise<void> {
+async function openBlock(id: string, attempt = 0): Promise<void> {
   if (!control) return;
   closeSession();
-  blockSelect.value = blockId;
+  const seq = ++openSeq;
+  blockId = id;
+  blockSelect.value = id;
   try {
-    session = await TerminalSession.attach({
+    const opened = await TerminalSession.attach({
       control,
       serverUrl,
       sessionId,
-      blockId,
+      blockId: id,
       term,
       onStatus: setStatus,
-      onClosed: () => (fitButton.disabled = true),
+      onClosed: (info) => {
+        if (session !== opened) return;
+        opened.dispose();
+        session = null;
+        fitButton.disabled = true;
+        // ペインが閉じた（4000）とき以外は、開き直す
+        if (info.code !== 4000) scheduleReopen(0);
+      },
     });
+    if (seq !== openSeq) {
+      // 待っている間に、別のペインが選ばれたか開き直しが始まった
+      opened.dispose();
+      return;
+    }
+    session = opened;
+    if (pendingInput) {
+      opened.sendInput(pendingInput);
+      pendingInput = '';
+    }
   } catch (e) {
+    if (seq !== openSeq) return;
     setStatus(`端末を開けませんでした: ${(e as Error).message}`);
+    if (control?.state === 'connected') scheduleReopen(attempt + 1);
     return;
   }
   fitButton.disabled = false;
   term.focus();
+}
+
+/** 出力接続を開き直す。制御接続がつなぎ直し中なら、つながったとき（afterReconnect）に開き直す。 */
+function scheduleReopen(attempt: number): void {
+  clearTimeout(reopenTimer);
+  const id = blockId;
+  const delay = REOPEN_DELAYS_MS[Math.min(attempt, REOPEN_DELAYS_MS.length - 1)];
+  reopenTimer = setTimeout(() => {
+    if (blockId === id && control?.state === 'connected') void openBlock(id, attempt);
+  }, delay);
+}
+
+/**
+ * 制御接続をつなぎ直したあと。
+ * 新しいクライアントになった（resumed が false）なら、セッションへのアタッチからやり直す。
+ * 出力接続は、切れたことにまだ気づいていないだけかもしれない（同じ経路で黙っていることが多い）ので、
+ * 同じクライアントのままでも必ず開き直す。
+ */
+async function afterReconnect(resumed: boolean): Promise<void> {
+  if (!control || !sessionId) return;
+  const id = blockId;
+  closeSession();
+  if (!resumed) {
+    try {
+      await control.call('session.attach', { session_id: sessionId });
+    } catch (e) {
+      setStatus(`セッションにアタッチし直せませんでした: ${(e as Error).message}`);
+      return;
+    }
+  }
+  if (id) await openBlock(id);
 }
 
 async function fitToScreen(): Promise<void> {
@@ -130,6 +213,7 @@ async function fitToScreen(): Promise<void> {
 }
 
 function closeSession(): void {
+  clearTimeout(reopenTimer);
   session?.dispose();
   session = null;
   fitButton.disabled = true;
@@ -140,6 +224,8 @@ function closeAll(): void {
   control?.close();
   control = null;
   sessionId = '';
+  blockId = '';
+  pendingInput = '';
   disableSelectors();
   fillSelect(sessionSelect, []);
   fillSelect(blockSelect, []);

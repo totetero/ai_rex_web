@@ -10,7 +10,6 @@
 // 重ねて描くと二重になるため。応答の直前に出た出力が format に入っていなかった場合だけ、
 // その分が欠ける（端末が静かなときは起きない）。
 
-import type { RexControlConnection } from './rex/control';
 import { RexDataConnection, dataUrl, type DataCloseInfo } from './rex/data';
 import type { StreamMessage } from './rex/stream';
 import { InputQueue } from './input-queue';
@@ -22,12 +21,16 @@ export interface TerminalLike {
   write(data: string | Uint8Array): void;
   reset(): void;
   resize(cols: number, rows: number): void;
-  onData(listener: (data: string) => void): { dispose(): void };
   options: { theme?: { foreground?: string; background?: string; cursor?: string } };
 }
 
+/** 制御接続のうち、ここで使う部分。RexControlConnection と ReconnectingControl のどちらでもよい。 */
+export interface ControlCaller {
+  call<T = unknown>(method: string, payload?: unknown): Promise<T>;
+}
+
 export interface TerminalSessionOptions {
-  control: RexControlConnection;
+  control: ControlCaller;
   serverUrl: string;
   sessionId: string;
   blockId: string;
@@ -48,14 +51,12 @@ export class TerminalSession {
   private painted = false;
   private disposed = false;
   private readonly input: InputQueue;
-  private readonly inputSub: { dispose(): void };
 
   private constructor(private readonly o: TerminalSessionOptions) {
     this.input = new InputQueue(
       (data) => this.callBlock('write', { data }),
       (e) => o.onStatus?.(`入力を送れませんでした: ${(e as Error).message}`),
     );
-    this.inputSub = o.term.onData((d) => this.input.push(d));
   }
 
   static async attach(options: TerminalSessionOptions): Promise<TerminalSession> {
@@ -67,6 +68,11 @@ export class TerminalSession {
       throw e;
     }
     return s;
+  }
+
+  /** キー入力を送る。前の送信が終わるまで待ってから、順番どおりに送る。 */
+  sendInput(data: string): void {
+    if (!this.disposed) this.input.push(data);
   }
 
   /**
@@ -86,7 +92,6 @@ export class TerminalSession {
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
-    this.inputSub.dispose();
     this.data?.close();
     this.data = null;
   }

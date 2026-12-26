@@ -224,6 +224,22 @@ describe('close', () => {
     conn.close();
     expect(ws.closedWith).toBe(1000);
   });
+
+  it('abandon はクローズフレームを送らず、待っている呼び出しを失敗させる', async () => {
+    const { conn, ws } = await connected();
+    const onClose = vi.fn();
+    conn.onClose(onClose);
+    const p = conn.call('session.list');
+
+    conn.abandon();
+
+    expect(ws.closedWith).toBeUndefined();
+    await expect(p).rejects.toBeInstanceOf(RexConnectionClosedError);
+    expect(onClose).toHaveBeenCalledOnce();
+    // 後から届いた応答や close は無視される
+    ws.serverClose(1006);
+    expect(onClose).toHaveBeenCalledOnce();
+  });
 });
 
 describe('controlUrl', () => {
