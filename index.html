@@ -3,6 +3,10 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1, interactive-widget=resizes-content" />
+    <meta name="theme-color" content="#1b1b1b" />
+    <link rel="manifest" href="./manifest.webmanifest" />
+    <link rel="icon" href="./icon.svg" type="image/svg+xml" />
+    <link rel="apple-touch-icon" href="./icon-192.png" />
     <title>ai_rex_web</title>
   </head>
   <body>
@@ -19,6 +23,7 @@
       <span id="status" role="status"></span>
     </header>
     <div id="terminal"></div>
+    <nav id="keybar" aria-label="補助キー"></nav>
     <script type="module" src="/src/main.ts"></script>
   </body>
 </html>
