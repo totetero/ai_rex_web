@@ -146,7 +146,7 @@ async function openBlock(id: string, attempt = 0): Promise<void> {
         opened.dispose();
         session = null;
         fitButton.disabled = true;
-        // ペインが閉じた（4000）とき以外は、開き直す
+        // ペインが閉じた（4000）とき以外（つなぎ直せなかったとき）は、しばらくして開き直す
         if (info.code !== 4000) scheduleReopen(0);
       },
     });
@@ -182,12 +182,17 @@ function scheduleReopen(attempt: number): void {
 
 /**
  * 制御接続をつなぎ直したあと。
- * 新しいクライアントになった（resumed が false）なら、セッションへのアタッチからやり直す。
- * 出力接続は、切れたことにまだ気づいていないだけかもしれない（同じ経路で黙っていることが多い）ので、
- * 同じクライアントのままでも必ず開き直す。
+ * 同じクライアントのまま（resumed が true）なら、出力接続を RESUME で続きから受け取り直す。
+ * 出力接続は、切れたことにまだ気づいていないだけかもしれない（同じ経路で黙っていることが多い）ため。
+ * 新しいクライアントになったなら、サーバーは出力のストリームも終わらせているので、
+ * セッションへのアタッチからやり直す。
  */
 async function afterReconnect(resumed: boolean): Promise<void> {
   if (!control || !sessionId) return;
+  if (resumed && session) {
+    await session.refresh();
+    return;
+  }
   const id = blockId;
   closeSession();
   if (!resumed) {

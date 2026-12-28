@@ -34,6 +34,7 @@ class FakeWebSocket {
   onclose: ((ev: { code: number; reason: string }) => void) | null = null;
   onerror: (() => void) | null = null;
   closedWith: number | undefined;
+  readyState = 1;
 
   constructor(
     readonly url: string,
@@ -46,6 +47,7 @@ class FakeWebSocket {
   }
   close(code?: number) {
     this.closedWith = code;
+    this.readyState = 3;
   }
 
   serverOpen() {
@@ -175,6 +177,71 @@ describe('RexDataConnection', () => {
 
     conn.close();
     expect(ws.closedWith).toBe(1000);
+  });
+});
+
+describe('resume', () => {
+  async function opened(onOutput: (s: string) => void = () => {}, onMessage = vi.fn()) {
+    const p = RexDataConnection.open(
+      { url: 'ws://x/api/data', ticket: TICKET, WebSocketImpl: WS },
+      { onOutput: (d) => onOutput(new TextDecoder().decode(d)), onMessage },
+    );
+    const ws = FakeWebSocket.last;
+    ws.serverOpen();
+    ws.serverSend(welcomeBytes());
+    return { conn: await p, ws, onMessage };
+  }
+  const enc = new TextEncoder();
+
+  it('古い接続を 4001 で閉じ、RESUME にトークンと受信済みバイト数を入れて続きを読む', async () => {
+    let out = '';
+    const { conn, ws: first, onMessage } = await opened((s) => (out += s));
+    const head = enc.encode(`SNAP\x1b_rex1;${NONCE};{"type":"resize","cols":80,"rows":24}\x1b\\ab`);
+    first.serverSend(head);
+    // Rex メッセージの途中で切れる
+    const msg = `\x1b_rex1;${NONCE};{"type":"theme"}\x1b\\`;
+    first.serverSend(enc.encode(msg.slice(0, 10)));
+    const counted = conn.bytesReceived;
+
+    const p = conn.resume();
+    expect(first.closedWith).toBe(4001);
+    const second = FakeWebSocket.last;
+    expect(second).not.toBe(first);
+    second.serverOpen();
+    const sent = second.sent[0];
+    expect(sent[0]).toBe(0x02);
+    expect(Array.from(sent.subarray(1, 17))).toEqual(Array.from({ length: 16 }, (_, i) => 0xa0 + i));
+    expect(new DataView(sent.buffer).getBigUint64(17, true)).toBe(BigInt(counted));
+
+    second.serverSend(welcomeBytes());
+    await p;
+
+    // 途中で切れたメッセージの残りと、続きの出力
+    second.serverSend(enc.encode(msg.slice(10) + 'cd'));
+    expect(out).toBe('abcd');
+    expect(onMessage).toHaveBeenLastCalledWith({ type: 'theme' });
+
+    // 古い接続から遅れて届いたものは無視する
+    first.serverSend(enc.encode('zz'));
+    expect(out).toBe('abcd');
+  });
+
+  it('REJECT なら RexDataRejectedError で失敗する', async () => {
+    const { conn } = await opened();
+    const p = conn.resume();
+    const ws = FakeWebSocket.last;
+    ws.serverOpen();
+    ws.serverSend(new Uint8Array([0x82, 0x03]));
+    await expect(p).rejects.toMatchObject({ reason: 3 });
+  });
+
+  it('nonce が変わっていたら失敗する', async () => {
+    const { conn } = await opened();
+    const p = conn.resume();
+    const ws = FakeWebSocket.last;
+    ws.serverOpen();
+    ws.serverSend(welcomeBytes(42n));
+    await expect(p).rejects.toThrow('nonce');
   });
 });
 

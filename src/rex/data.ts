@@ -111,62 +111,24 @@ export class RexDataConnection {
   private parser: TerminalStreamParser;
   private _bytesReceived = 0;
   private _welcome: DataWelcome;
+  private ws: WebSocket;
 
   private constructor(
-    private readonly ws: WebSocket,
+    ws: WebSocket,
     welcome: DataWelcome,
+    private readonly options: Omit<DataOptions, 'ticket'>,
     private readonly handlers: DataHandlers,
   ) {
     this._welcome = welcome;
     this.parser = new TerminalStreamParser(welcome.nonce);
-    ws.onmessage = (ev) => this.handleData(new Uint8Array(ev.data as ArrayBuffer));
-    ws.onclose = (ev) => this.handlers.onClose?.({ code: ev.code, reason: ev.reason });
+    this.ws = ws;
+    this.adopt(ws);
   }
 
   /** 接続を開いて HELLO を送り、WELCOME を受け取るまで待つ。 */
-  static open(options: DataOptions, handlers: DataHandlers = {}): Promise<RexDataConnection> {
-    const hello = encodeHello(options.ticket);
-    const WS = options.WebSocketImpl ?? WebSocket;
-    const ws = new WS(options.url, TERMINAL_SUBPROTOCOL);
-    ws.binaryType = 'arraybuffer';
-
-    return new Promise((resolve, reject) => {
-      let settled = false;
-      const fail = (e: Error) => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        reject(e);
-        ws.close();
-      };
-      const timer = setTimeout(
-        () => fail(new Error('Rex サーバーから出力接続の WELCOME が届きません')),
-        HANDSHAKE_TIMEOUT_MS,
-      );
-
-      ws.onopen = () => ws.send(hello);
-      ws.onerror = () => {
-        // 詳細は続く close イベントで受け取る
-      };
-      ws.onclose = (ev) =>
-        fail(new Error(`出力接続が閉じました (${ev.code}${ev.reason ? `: ${ev.reason}` : ''})`));
-      ws.onmessage = (ev) => {
-        if (!(ev.data instanceof ArrayBuffer)) {
-          return fail(new Error('出力接続の最初のメッセージがバイナリではありません'));
-        }
-        let hs: ServerHandshake;
-        try {
-          hs = parseServerHandshake(new Uint8Array(ev.data));
-        } catch (e) {
-          return fail(e as Error);
-        }
-        if (hs.type === 'reject') return fail(new RexDataRejectedError(hs.reason));
-        settled = true;
-        clearTimeout(timer);
-        const { type: _, ...welcome } = hs;
-        resolve(new RexDataConnection(ws, welcome, handlers));
-      };
-    });
+  static async open(options: DataOptions, handlers: DataHandlers = {}): Promise<RexDataConnection> {
+    const { ws, welcome } = await handshake(options, encodeHello(options.ticket));
+    return new RexDataConnection(ws, welcome, options, handlers);
   }
 
   get welcome(): DataWelcome {
@@ -178,9 +140,42 @@ export class RexDataConnection {
     return this._bytesReceived;
   }
 
+  /**
+   * 新しい接続を開き、RESUME で続きから受け取る。チケットも制御接続も要らない。
+   * 今の接続がまだ開いていれば、ストリームを終わらせないコード（4001）で閉じる。
+   * サーバーは古い接続を新しい接続に置き換え、まだ受け取っていない最初のバイトから送り直す。
+   * 断られたら RexDataRejectedError で失敗する。そのときは新しいチケットで始め直す必要がある。
+   */
+  async resume(): Promise<void> {
+    const old = this.ws;
+    old.onmessage = null;
+    old.onclose = null;
+    // 0: CONNECTING, 1: OPEN
+    if (old.readyState === 0 || old.readyState === 1) {
+      old.close(4001, 'resuming');
+    }
+
+    const resumeMsg = encodeResume(this._welcome.reconnectToken, this._bytesReceived);
+    const { ws, welcome } = await handshake(this.options, resumeMsg);
+    if (welcome.nonce !== this._welcome.nonce) {
+      // 同じストリームなら nonce は変わらない。違えば続きとして読めない
+      ws.close(1000);
+      throw new Error('再開した出力接続のチャネル nonce が前と違います');
+    }
+    this._welcome = welcome;
+    this.ws = ws;
+    this.adopt(ws);
+  }
+
   /** ステータス 1000 で閉じる。サーバーはストリームを終わらせる。 */
   close(): void {
+    this.ws.onclose = null;
     this.ws.close(1000);
+  }
+
+  private adopt(ws: WebSocket): void {
+    ws.onmessage = (ev) => this.handleData(new Uint8Array(ev.data as ArrayBuffer));
+    ws.onclose = (ev) => this.handlers.onClose?.({ code: ev.code, reason: ev.reason });
   }
 
   private handleData(chunk: Uint8Array): void {
@@ -190,6 +185,54 @@ export class RexDataConnection {
       else this.handlers.onMessage?.(item.message);
     }
   }
+}
+
+/** 出力接続を開き、最初のメッセージ（HELLO か RESUME）を送って WELCOME を待つ。 */
+function handshake(
+  options: Omit<DataOptions, 'ticket'>,
+  first: Uint8Array<ArrayBuffer>,
+): Promise<{ ws: WebSocket; welcome: DataWelcome }> {
+  const WS = options.WebSocketImpl ?? WebSocket;
+  const ws = new WS(options.url, TERMINAL_SUBPROTOCOL);
+  ws.binaryType = 'arraybuffer';
+
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const fail = (e: Error) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      reject(e);
+      ws.close();
+    };
+    const timer = setTimeout(
+      () => fail(new Error('Rex サーバーから出力接続の WELCOME が届きません')),
+      HANDSHAKE_TIMEOUT_MS,
+    );
+
+    ws.onopen = () => ws.send(first);
+    ws.onerror = () => {
+      // 詳細は続く close イベントで受け取る
+    };
+    ws.onclose = (ev) =>
+      fail(new Error(`出力接続が閉じました (${ev.code}${ev.reason ? `: ${ev.reason}` : ''})`));
+    ws.onmessage = (ev) => {
+      if (!(ev.data instanceof ArrayBuffer)) {
+        return fail(new Error('出力接続の最初のメッセージがバイナリではありません'));
+      }
+      let hs: ServerHandshake;
+      try {
+        hs = parseServerHandshake(new Uint8Array(ev.data));
+      } catch (e) {
+        return fail(e as Error);
+      }
+      if (hs.type === 'reject') return fail(new RexDataRejectedError(hs.reason));
+      settled = true;
+      clearTimeout(timer);
+      const { type: _, ...welcome } = hs;
+      resolve({ ws, welcome });
+    };
+  });
 }
 
 /** http(s)://host[:port] のようなサーバーの URL から出力接続の URL を作る。 */
