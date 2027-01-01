@@ -47,4 +47,43 @@ body {
   flex: 1;
   min-height: 0;
   padding: 2px;
+  /* Rex 側の端末が画面より大きいときは、横にも縦にもスクロールして見る */
+  overflow: auto;
+}
+
+#keybar {
+  display: none;
+  gap: 4px;
+  padding: 4px;
+  overflow-x: auto;
+  background: #1b1b1b;
+  border-top: 1px solid #333;
+}
+
+#keybar button {
+  flex: 0 0 auto;
+  min-width: 2.6em;
+  padding: 8px 6px;
+  font: inherit;
+  color: #ddd;
+  background: #2b2b2b;
+  border: 1px solid #444;
+  border-radius: 6px;
+  touch-action: manipulation;
+}
+
+#keybar button.active {
+  color: #000;
+  background: #5ad17a;
+}
+
+/* 指で操作する端末（スマホやタブレット）だけに補助キーを出す */
+@media (pointer: coarse) {
+  #keybar {
+    display: flex;
+  }
+
+  #server-url {
+    width: 12em;
+  }
 }

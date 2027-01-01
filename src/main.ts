@@ -6,6 +6,7 @@ import { controlUrl } from './rex/control';
 import { ReconnectingControl } from './rex/reconnecting-control';
 import { listTerminalBlocks, pickDefaultBlock, type SessionView, type TerminalBlock } from './rex/view';
 import { TerminalSession } from './terminal-session';
+import { KeyBar } from './keybar';
 
 const SERVER_KEY = 'ai_rex_web.server';
 
@@ -45,8 +46,10 @@ const REOPEN_DELAYS_MS = [500, 1_000, 2_000, 5_000];
 
 const setStatus = (text: string) => (statusText.textContent = text);
 
-serverInput.value =
-  new URLSearchParams(location.search).get('server') ?? localStorage.getItem(SERVER_KEY) ?? '';
+// 接続先: ?server= → 前回の接続先 → このページと同じ場所（tailscale serve で Rex と一緒に配信したとき）
+const knownServer =
+  new URLSearchParams(location.search).get('server') ?? localStorage.getItem(SERVER_KEY);
+serverInput.value = knownServer ?? (import.meta.env.DEV ? '' : location.origin);
 
 form.addEventListener('submit', (ev) => {
   ev.preventDefault();
@@ -56,10 +59,17 @@ sessionSelect.addEventListener('change', () => void openSession(sessionSelect.va
 blockSelect.addEventListener('change', () => void openBlock(blockSelect.value));
 fitButton.addEventListener('click', () => void fitToScreen());
 
-term.onData((data) => {
+function sendInput(data: string): void {
   if (session) session.sendInput(data);
   else if (blockId) pendingInput = (pendingInput + data).slice(-MAX_PENDING_INPUT);
+}
+
+const keyBar = new KeyBar($('keybar'), {
+  send: sendInput,
+  applicationCursorKeys: () => term.modes.applicationCursorKeysMode,
+  focus: () => term.focus(),
 });
+term.onData((data) => sendInput(keyBar.transform(data)));
 
 // スリープから戻ったときやネットワークが戻ったときは、接続が生きているかすぐに確かめる
 document.addEventListener('visibilitychange', () => {
@@ -259,3 +269,6 @@ function blockLabel(b: TerminalBlock): string {
   const name = b.label || b.blockId.slice(-6);
   return `${win} / ${name}${b.inActiveWindow && b.focused ? ' *' : ''}`;
 }
+
+// 接続先がわかっていれば、開いたらすぐ接続する（ホーム画面から開いたときに押す手間を省く）
+if (serverInput.value && (knownServer || !import.meta.env.DEV)) void connect(serverInput.value);
